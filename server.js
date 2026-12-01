@@ -3,6 +3,8 @@ require('dotenv').config();
 const path = require('path');
 const express = require('express');
 const { Sequelize, DataTypes } = require('sequelize');
+const createJsonFileStore = require('./jsonFileStore');
+const createCriticalLogger = require('./criticalLogger');
 const algorithmModel = require('./models/algorithm');
 const userModel = require('./models/user');
 const createAlgorithmRepository = require('./models/algorithmRepository');
@@ -12,37 +14,21 @@ const createFileLogger = require('./logger');
 const app = express();
 const port = process.env.PORT || 3000;
 const requestLogPath = path.join(__dirname, 'logs', 'requests.log');
+const additionLogPath = path.join(__dirname, 'logs', 'additions.log');
+const algorithmDataPath = path.join(__dirname, 'data', 'algorithms.json');
 const algorithmLimits = { name: 80, type: 40, description: 500 };
-let logFileUnavailable = false;
-
 
 const logger = createFileLogger(requestLogPath, {
     maxFileSize: 5 * 1024 * 1024, 
     maxBackups: 3,
     onError: (message, error) => {
-        logFileUnavailable = true;
-        console.error(`[logger] ${message}${error ? `: ${error.code || error.message}` : ''}`);
-    },
-    onReady: () => {
-        logFileUnavailable = false;
+        console.error(`[request logger] ${message}${error ? `: ${error.code || error.message}` : ''}`);
     }
 });
+const additionLogger = createCriticalLogger(additionLogPath);
+const algorithmStore = createJsonFileStore(algorithmDataPath);
+let pendingAlgorithmWrite = Promise.resolve();
 
-const demoItems = [
-    {
-        id: 1,
-        name: 'Быстрая сортировка',
-        type: 'Сортировка',
-        description: 'Рекурсивный алгоритм сортировки массива методом разбиения.'
-    },
-    {
-        id: 2,
-        name: 'Бинарный поиск',
-        type: 'Поиск',
-        description: 'Поиск элемента в отсортированном массиве за логарифмическое время.'
-    }
-];
-let nextDemoItemId = demoItems.reduce((maxId, item) => Math.max(maxId, item.id), 0) + 1;
 const sequelize = new Sequelize(process.env.DATABASE_URL, {
     dialect: process.env.DB_DIALECT || 'postgres'
 });
@@ -77,20 +63,6 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '16kb' }));
 app.use(express.urlencoded({ extended: false, limit: '16kb', parameterLimit: 20 }));
 app.use(express.static('public', { index: false }));
-
-app.use((req, res, next) => {
-    if (!logFileUnavailable) {
-        return next();
-    }
-
-    const message = 'Сервис временно недоступен: возникла проблема с файлом журнала. Попробуйте позже.';
-
-    if (req.path.startsWith('/algorithms') || req.path.startsWith('/auth')) {
-        return res.status(503).json({ error: message });
-    }
-
-    return res.status(503).render('log-error', { title: 'Проблема с журналом' });
-});
 
 const demoAuth = (req, res, next) => {
     if (req.query.auth !== '1') {
@@ -156,27 +128,49 @@ const algorithmData = (data) => ({
     description: data.description.trim()
 });
 
+const reportDataFileError = (res, error) => {
+    console.error('[algorithm data file] Ошибка чтения или записи файла:', error);
+    return res.status(502).render('502', { title: 'Ошибка файла данных' });
+};
+
 app.use('/auth', authRouter);
 
 app.get('/login', (req, res) => {
-    res.render('login', { title: 'Авторизация' });
+    res.render('login', { title: 'Авторизация', hideNavigation: true });
+});
+
+app.get('/logout', (req, res) => {
+    res.redirect('/login');
 });
 
 app.get('/test-500', (req, res, next) => {
     next(new Error('Искусственно вызванная ошибка для проверки страницы 500'));
 });
 
-app.get('/', demoAuth, (req, res) => {
-    res.render('index', {
-        title: 'Алгоритмы',
-        items: demoItems,
-        user: req.user,
-        added: req.query.added === '1'
-    });
+app.get('/', demoAuth, async (req, res) => {
+    try {
+        const items = await algorithmStore.read();
+        return res.render('index', {
+            title: 'Алгоритмы',
+            items,
+            user: req.user,
+            added: req.query.added === '1'
+        });
+    } catch (error) {
+        return reportDataFileError(res, error);
+    }
 });
 
-app.get('/item/:id', demoAuth, (req, res, next) => {
-    const item = demoItems.find((currentItem) => currentItem.id === Number(req.params.id));
+app.get('/item/:id', demoAuth, async (req, res, next) => {
+    let items;
+
+    try {
+        items = await algorithmStore.read();
+    } catch (error) {
+        return reportDataFileError(res, error);
+    }
+
+    const item = items.find((currentItem) => currentItem.id === Number(req.params.id));
 
     if (!item) {
         return next();
@@ -194,7 +188,7 @@ app.get('/add', demoAuth, (req, res) => {
     });
 });
 
-app.post('/add', demoAuth, (req, res) => {
+app.post('/add', demoAuth, async (req, res) => {
     const validationError = validateAlgorithm(req.body);
 
     if (validationError) {
@@ -213,12 +207,33 @@ app.post('/add', demoAuth, (req, res) => {
     }
 
     const { name, type, description } = algorithmData(req.body);
-    demoItems.push({
-        id: nextDemoItemId++,
-        name,
-        type,
-        description
+    const addOperation = pendingAlgorithmWrite.then(async () => {
+        const items = await algorithmStore.read();
+        const id = items.reduce((maxId, item) => Math.max(maxId, item.id), 0) + 1;
+        const item = { id, name, type, description };
+
+        await additionLogger.write(JSON.stringify({
+            timestamp: new Date().toISOString(),
+            action: 'add-algorithm',
+            id,
+            name,
+            type
+        }));
+        items.push(item);
+        await algorithmStore.write(items);
     });
+    pendingAlgorithmWrite = addOperation.then(() => undefined, () => undefined);
+
+    try {
+        await addOperation;
+    } catch (error) {
+        if (error.isCriticalLogError) {
+            console.error('[critical logger] Не удалось записать лог добавления:', error);
+            return res.status(503).render('log-error', { title: 'Проблема с журналом' });
+        }
+
+        return reportDataFileError(res, error);
+    }
 
     return res.redirect('/?auth=1&added=1');
 });

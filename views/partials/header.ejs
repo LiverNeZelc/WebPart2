@@ -10,10 +10,15 @@
     <header class="site-header">
         <div class="header-inner">
             <a class="brand" href="/?auth=1">Алгоритмы</a>
-            <nav aria-label="Основная навигация">
-                <a href="/?auth=1">Главная</a>
-                <a href="/add?auth=1">Добавить</a>
-            </nav>
+            <% if (typeof hideNavigation === 'undefined' || !hideNavigation) { %>
+                <nav aria-label="Основная навигация">
+                    <a href="/?auth=1">Главная</a>
+                    <a href="/add?auth=1">Добавить</a>
+                    <% if (typeof user !== 'undefined' && user) { %>
+                        <a href="/logout">Выйти</a>
+                    <% } %>
+                </nav>
+            <% } %>
         </div>
     </header>
     <main class="container">
