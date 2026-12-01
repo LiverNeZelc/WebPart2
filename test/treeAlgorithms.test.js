@@ -16,6 +16,41 @@ test('ordered binary trees search by comparison path', async () => {
     assert.match(createTreeTrace('BST', items, 'not-a-number').steps[0].log, /Введите целое число/);
 });
 
+test('tree examples search the listed keys and report the BST path', async () => {
+    const { createTreeTrace } = await import('../my-app/src/treeAlgorithms.js');
+    const items = ['8', '3', '10', '1', '6'];
+    const bstTrace = createTreeTrace('BST', items, '6');
+    const bstLabels = new Map(bstTrace.model.nodes.map((node) => [node.id, node.label]));
+
+    assert.deepEqual(
+        bstTrace.steps.filter((step) => step.current).map((step) => bstLabels.get(step.current)),
+        ['8', '3', '6']
+    );
+    assert.equal(bstTrace.steps.at(-1).found, true);
+    assert.equal(createTreeTrace('BST', items, '99').steps.at(-1).found, false);
+
+    for (const kind of ['AVL', 'RED_BLACK']) {
+        assert.equal(createTreeTrace(kind, items, '6').steps.at(-1).found, true);
+    }
+
+    for (const kind of ['B_TREE', 'B_PLUS_TREE']) {
+        assert.equal(
+            createTreeTrace(kind, ['5', '10', '15', '20', '25', '30'], '20').steps.at(-1).found,
+            true,
+            `${kind} finds 20`
+        );
+    }
+
+    assert.equal(createTreeTrace('TRIE', ['граф', 'графы', 'гром'], 'графы').steps.at(-1).found, true);
+    for (const kind of ['SEGMENT', 'FENWICK']) {
+        assert.equal(
+            createTreeTrace(kind, ['2', '-1', '5', '4', '3'], '1-3').steps.at(-1).result,
+            8,
+            `${kind} sums the inclusive range [1..3]`
+        );
+    }
+});
+
 test('B-tree and B+ tree route through internal nodes to matching keys', async () => {
     const { createTreeTrace } = await import('../my-app/src/treeAlgorithms.js');
     const items = Array.from({ length: 20 }, (_, index) => String(index * 3 + 1));

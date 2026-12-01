@@ -6,6 +6,7 @@ const express = require('express');
 const { createHash } = require('node:crypto');
 const jwt = require('jsonwebtoken');
 const createAuth = require('../auth');
+const createGraphRoutes = require('../routes/graphs');
 
 test('authentication refuses missing or weak JWT signing secrets', () => {
     const originalSecret = process.env.JWT_SECRET;
@@ -148,4 +149,105 @@ test('JWT sessions use typed HS256 tokens, HttpOnly rotating refresh cookies and
     assert.ok(actionRecords.some((record) => (
         record.action === 'auth.logout' && record.user_id === 1
     )));
+});
+
+test('authentication examples cover registration, login and protected graph requests', async (t) => {
+    const originalSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = 'test-secret-with-more-than-thirty-two-random-looking-bytes';
+    t.after(() => {
+        if (originalSecret === undefined) delete process.env.JWT_SECRET;
+        else process.env.JWT_SECRET = originalSecret;
+    });
+
+    const users = createUserModel();
+    const { router, authenticate } = createAuth(users);
+    const graph = {
+        _id: { toString: () => '64b000000000000000000010' },
+        name: 'Граф 1',
+        description: 'Пример для проверки обходов',
+        directed: false,
+        vertices: [
+            { id: 'A', label: 'A', x: 100, y: 80 },
+            { id: 'B', label: 'B', x: 250, y: 80 },
+            { id: 'C', label: 'C', x: 100, y: 220 },
+            { id: 'D', label: 'D', x: 400, y: 80 },
+            { id: 'E', label: 'E', x: 250, y: 220 }
+        ],
+        edges: [
+            { source: 'A', target: 'B' },
+            { source: 'A', target: 'C' },
+            { source: 'B', target: 'D' },
+            { source: 'C', target: 'E' }
+        ],
+        owner_id: 1
+    };
+    const Graph = {
+        find: () => ({
+            sort() { return this; },
+            lean: async () => [graph]
+        }),
+        create: async (values) => Object.assign(graph, values)
+    };
+    const app = express();
+    app.use(express.json());
+    app.use('/auth', router);
+    app.use('/graphs', createGraphRoutes(Graph, authenticate));
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const postJson = (url, body, headers = {}) => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body)
+    });
+
+    const createdResponse = await postJson(`${baseUrl}/auth/register`, {
+        username: 'student1',
+        password: 'secret12'
+    });
+    assert.equal(createdResponse.status, 201);
+    const registration = await createdResponse.json();
+    assert.equal(registration.user.username, 'student1');
+    assert.ok(registration.accessToken);
+
+    const duplicateResponse = await postJson(`${baseUrl}/auth/register`, {
+        username: 'student1',
+        password: 'secret12'
+    });
+    assert.equal(duplicateResponse.status, 409);
+
+    const shortUsernameResponse = await postJson(`${baseUrl}/auth/register`, {
+        username: 'ab',
+        password: 'secret12'
+    });
+    assert.equal(shortUsernameResponse.status, 400);
+
+    const loginResponse = await postJson(`${baseUrl}/auth/login`, {
+        username: 'student1',
+        password: 'secret12'
+    });
+    assert.equal(loginResponse.status, 200);
+    assert.ok((await loginResponse.json()).accessToken);
+
+    const wrongPasswordResponse = await postJson(`${baseUrl}/auth/login`, {
+        username: 'student1',
+        password: 'wrongpass'
+    });
+    assert.equal(wrongPasswordResponse.status, 401);
+
+    const unauthorizedGraphResponse = await fetch(`${baseUrl}/graphs`);
+    assert.equal(unauthorizedGraphResponse.status, 401);
+
+    const graphResponse = await postJson(`${baseUrl}/graphs`, {
+        name: graph.name,
+        description: graph.description,
+        directed: graph.directed,
+        vertices: graph.vertices,
+        edges: graph.edges
+    }, { Authorization: `Bearer ${registration.accessToken}` });
+    assert.equal(graphResponse.status, 201);
+    const createdGraph = await graphResponse.json();
+    assert.deepEqual(createdGraph.vertices.map((vertex) => vertex.id), ['A', 'B', 'C', 'D', 'E']);
+    assert.deepEqual(createdGraph.edges, graph.edges);
 });
